@@ -2,8 +2,9 @@ name: Update guidance and deploy
 
 on:
   schedule:
-    # About 4.5 h after each GFS cycle, when MAV, NBM and ECMWF are all out.
-    - cron: "40 4,10,16,22 * * *"
+    # Every hour, off the top of the hour. GitHub often skips scheduled runs when it is busy,
+    # so frequent slots keep the page fresh; each run picks up whatever is newest (NBM is hourly).
+    - cron: "23 * * * *"
   workflow_dispatch:
   push:
     branches: [main]
