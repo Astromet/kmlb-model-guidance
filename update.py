@@ -7,11 +7,14 @@ Fetches the latest and the 12-hours-earlier runs of
   * NBM v5 NBS                             - weather.gov MDL text bulletins
   * ECMWF IFS 0.25 (deterministic) + ENS   - Open-Meteo
   * UKMET global 10 km + MOGREPS-G         - Open-Meteo
+  * HRRR CONUS 3 km (00/06/12/18Z, 48 h)   - Open-Meteo
+  * GFS LAMP (hourly, out to 38 h)         - NOMADS text bulletins
 and writes
   data/models.json    latest runs, one row per model / element / valid time
   data/previous.json  wind, gusts and P12 from each model's run 12 hours earlier
   data/mex.json       GFS extended MOS (MEX), latest run, 12-hourly to day 8, with climatology
   data/ext.json       ECMWF and UKMET extended (raw model), on the MEX valid times
+  data/lamp.json      GFS LAMP station bulletin, latest issuance, hourly to 38 h
   data/ndfd.json      NWS official forecast (NDFD grid): wind, gusts and P12 at the station
   data/meta.json      when this ran and which runs it used
 
@@ -457,9 +460,11 @@ def iso(t):
 
 
 BULLETIN_MODELS = (
-    # name, deterministic model, ensemble model, ensemble meta.json key
-    ("ECMWF", "ecmwf_ifs025", "ecmwf_ifs025", "ecmwf_ifs025_ensemble"),
-    ("UKMET", "ukmo_global_deterministic_10km", "ukmo_global_ensemble_20km", "ukmo_global_ensemble_20km"),
+    # name, deterministic model, ensemble model, ensemble meta.json key, forecast days
+    ("ECMWF", "ecmwf_ifs025", "ecmwf_ifs025", "ecmwf_ifs025_ensemble", 5),
+    ("UKMET", "ukmo_global_deterministic_10km", "ukmo_global_ensemble_20km", "ukmo_global_ensemble_20km", 5),
+    # HRRR: the 00/06/12/18Z runs reach 48 h; no ensemble, so rain chances come only from its MOS
+    ("HRRR", "ncep_hrrr_conus", None, None, 3),
 )
 
 
@@ -475,20 +480,22 @@ def latest_run(det_model, lat, lon, now):
     return None
 
 
-def bulletin_model(M, det_model, ens_model, ens_key, lat, lon, now, rows, prev_rows, meta):
-    """ECMWF or UKMET in the 3-hourly bulletin layout, with KMLB-trained MOS where it exists."""
+def bulletin_model(M, det_model, ens_model, ens_key, days, lat, lon, now, rows, prev_rows, meta):
+    """ECMWF, UKMET or HRRR in the 3-hourly bulletin layout, with KMLB-trained MOS where it exists."""
     run = latest_run(det_model, lat, lon, now)
     if not run:
         print(f"warning: no {M} run found", file=sys.stderr)
         return
-    q = (f"latitude={lat}&longitude={lon}&models={det_model}&timezone=GMT&forecast_days=5"
+    q = (f"latitude={lat}&longitude={lon}&models={det_model}&timezone=GMT&forecast_days={days}"
          "&wind_speed_unit=kn&temperature_unit=fahrenheit&precipitation_unit=inch")
     det = get_json(f"{SR}?{q}&run={iso(run)}&hourly=temperature_2m,dew_point_2m,cloud_cover,"
                    "wind_direction_10m,wind_speed_10m,wind_gusts_10m,precipitation,snowfall,cape,"
                    "pressure_msl,relative_humidity_2m")
-    ens = get_json(f"{ENS}?latitude={lat}&longitude={lon}&models={ens_model}&hourly=precipitation"
-                   "&precipitation_unit=inch&timezone=GMT&past_days=1&forecast_days=5")
-    em = get_json(f"https://ensemble-api.open-meteo.com/data/{ens_key}/static/meta.json")
+    ens = em = None
+    if ens_model:
+        ens = get_json(f"{ENS}?latitude={lat}&longitude={lon}&models={ens_model}&hourly=precipitation"
+                       "&precipitation_unit=inch&timezone=GMT&past_days=1&forecast_days=5")
+        em = get_json(f"https://ensemble-api.open-meteo.com/data/{ens_key}/static/meta.json")
     meta[M] = iso(run) + "Z"
     if em:
         meta[f"{M} ENS"] = iso(datetime.fromtimestamp(em["last_run_initialisation_time"], UTC)) + "Z"
@@ -553,12 +560,17 @@ def bulletin_model(M, det_model, ens_model, ens_key, lat, lon, now, rows, prev_r
                     wet += sum(s) >= 0.0495  # share of members with >= 0.05 in
             if tot:
                 rows.add(M, run, c, f"P{h:02d}", round(100 * wet / tot))
+            elif not ens_model and w is not None:
+                rows.add(M, run, c, f"P{h:02d}", 100 if sum(w) >= 0.01 else 0)  # placeholder until MOS replaces it
             if h == 6:
                 cp = win(col("cape"), idx, c, 6)
                 if cp:
                     rows.add(M, run, c, "CAP", max(cp), str(round(max(cp) / 100)))
     if apply_mos(rows, M, run, mos_series(H)):
         meta[f"{M} MOS"] = COEFS.get("trained")
+    if not ens_model:  # rain chances only where MOS gave one (never the raw yes/no)
+        rs = iso(run) + "Z"
+        rows[:] = [r for r in rows if not (r["model"] == M and r["run"] == rs and r["element"] in ("P06", "P12") and not r.get("mos"))]
     # the run 12 hours earlier: wind and gusts (wind through MOS too, so the change charts compare like with like)
     prior = run - timedelta(hours=12)
     pj = get_json(f"{SR}?{q}&run={iso(prior)}&hourly=wind_speed_10m,wind_gusts_10m,temperature_2m,dew_point_2m,"
@@ -577,6 +589,56 @@ def bulletin_model(M, det_model, ens_model, ens_key, lat, lon, now, rows, prev_r
                 g = round(G[i])
                 prev_rows.add(M, prior, v, "GST", g, f"{g:02d}")
         apply_mos(prev_rows, M, prior, mos_series(P))
+
+
+# ------------------------------------------------------------------ GFS LAMP station bulletin (NOMADS)
+LMP = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/lmp/prod/"
+LAMP_SKIP = {"PCO", "PC1", "LC1", "CC1"}  # yes/no category flags that repeat the rows above them
+
+
+def lamp_block(text, sta):
+    m = re.search(rf"^ {sta}\s+GFS LAMP GUIDANCE.*?(?=\n\s*\n|\Z)", text or "", re.M | re.S)
+    return m.group(0) if m else None
+
+
+def parse_lamp(block, rows):
+    lines = block.split("\n")
+    run = datetime.strptime(re.search(r"(\d\d/\d\d/\d{4})\s+(\d{4}) UTC", lines[0]).group(0)[:-4].strip(),
+                            "%m/%d/%Y  %H%M").replace(tzinfo=UTC)
+    rowmap = {l[1:4].strip(): l for l in lines[1:] if l[1:4].strip()}
+    base = run.replace(minute=0)
+    if "HR" in rowmap:  # extension: projection hours from the issuance hour
+        vt = [base + timedelta(hours=int(x)) for x in fields(rowmap["HR"]) if x]
+    else:
+        vt = valid_times(base, [int(x) for x in fields(rowmap["UTC"]) if x])
+    n = len(vt)
+    for key, l in rowmap.items():
+        if key in ("UTC", "HR", "DT") or key in LAMP_SKIP:
+            continue
+        for t, f in zip(vt, (fields(l) + [""] * n)[:n]):
+            if f:
+                v = num(f)
+                rows.add("LAMP", run, t, key, v, f)
+    return run
+
+
+def lamp(sta, now, rows, meta):
+    """Latest full LAMP issuance (at :30 each hour, 1-25 h) plus its extension (26-38 h)."""
+    for back in range(6):
+        t = (now - timedelta(hours=back)).replace(minute=30, second=0, microsecond=0)
+        if t > now:
+            continue
+        base = f"{LMP}lmp.{t:%Y%m%d}/lmp.t{t:%H%M}z."
+        blk = lamp_block(get(base + "lavtxt.ascii", tries=2), sta)
+        if not blk:
+            continue
+        run = parse_lamp(blk, rows)
+        ext = lamp_block(get(base + "lavtxt_ext.ascii", tries=2), sta)
+        if ext:
+            parse_lamp(ext, rows)
+        meta["LAMP"] = run.strftime("%Y-%m-%dT%H:%MZ")
+        return
+    print(f"warning: no LAMP bulletin for {sta}", file=sys.stderr)
 
 
 # ------------------------------------------------------------------ NWS official forecast (NDFD grid)
@@ -695,6 +757,12 @@ def main():
     except Exception as e:
         print(f"warning: extended ECMWF/UKMET failed: {e}", file=sys.stderr)
 
+    lampr = Rows()
+    try:
+        lamp(sta, now, lampr, meta)
+    except Exception as e:
+        print(f"warning: LAMP failed: {e}", file=sys.stderr)
+
     nws = Rows()
     try:
         ndfd(a.lat, a.lon, nws, meta)
@@ -712,6 +780,8 @@ def main():
         json.dump({"rows": mexr}, f, separators=(",", ":"))
     with open(os.path.join(a.out, "ext.json"), "w") as f:
         json.dump({"rows": extr}, f, separators=(",", ":"))
+    with open(os.path.join(a.out, "lamp.json"), "w") as f:
+        json.dump({"rows": lampr}, f, separators=(",", ":"))
     with open(os.path.join(a.out, "ndfd.json"), "w") as f:
         json.dump({"rows": nws}, f, separators=(",", ":"))
     # MOS verification (from the weekly training) as rows for the page
@@ -731,7 +801,7 @@ def main():
         json.dump({"rows": vrows}, f, separators=(",", ":"))
     with open(os.path.join(a.out, "meta.json"), "w") as f:
         json.dump({"station": sta, "generated": now.strftime("%Y-%m-%dT%H:%MZ"), "runs": meta}, f, indent=1)
-    print(f"{len(rows)} rows, {len(prev)} prior rows, {len(nws)} NWS rows, {len(mexr)} MEX rows, {len(extr)} extended rows; runs: {meta}")
+    print(f"{len(rows)} rows, {len(prev)} prior rows, {len(nws)} NWS rows, {len(mexr)} MEX rows, {len(extr)} extended rows, {len(lampr)} LAMP rows; runs: {meta}")
 
 
 if __name__ == "__main__":

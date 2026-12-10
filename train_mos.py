@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-train_mos.py - train KMLB MOS equations for ECMWF and UKMET.
+train_mos.py - train KMLB MOS equations for ECMWF, UKMET and HRRR.
 
 Predictands (KMLB ASOS, Iowa Environmental Mesonet archive):
   TMP, DPT, WSP every 3 h; XN max 12Z-00Z / min 00Z-12Z from hourly temperatures;
@@ -8,6 +8,8 @@ Predictands (KMLB ASOS, Iowa Environmental Mesonet archive):
 Predictors (mos.py) come from past forecasts at the KMLB grid point:
   ECMWF IFS 0.25  - Open-Meteo previous-runs archive, lead days 0-7 (Feb 2024 onward)
   UKMET global    - previous-runs archive where complete, then individual 00Z/12Z runs (last ~7 months)
+  HRRR CONUS      - individual 00Z/12Z runs to 48 h (last ~6 months), plus the previous-runs archive's
+                    next-day forecasts (lead about 24 h) from mid-2024; lead days 0-2
 Method, as in NWS MOS:
   continuous elements: multiple linear regression with forward selection (up to 6 terms)
   probabilities: REEP (linear regression on the 0/1 event), clipped to 0-100%
@@ -45,7 +47,12 @@ UNITS = "&temperature_unit=fahrenheit&wind_speed_unit=kn&precipitation_unit=inch
 MODELS = {
     "ECMWF": {"om": "ecmwf_ifs025", "prev_start": datetime(2024, 2, 1, tzinfo=UTC), "single": False},
     "UKMET": {"om": "ukmo_global_deterministic_10km", "prev_start": datetime(2024, 8, 1, tzinfo=UTC), "single": True},
+    # HRRR runs hourly, so its archive's "day 0" is a 0-1 h forecast: only day 1 (about 24 h) is used from it
+    "HRRR": {"om": "ncep_hrrr_conus", "prev_start": datetime(2024, 7, 1, tzinfo=UTC), "single": True,
+             "prev_days": (1,), "single_days": 3, "single_all": True},
 }
+if len(sys.argv) > 1:  # train only the models named, keeping the others' saved equations
+    MODELS = {k: v for k, v in MODELS.items() if k in sys.argv[1:]}
 
 
 def log(*a):
@@ -133,13 +140,13 @@ def predictand(obs, element, t):
 
 
 # ------------------------------------------------------------------ model archives
-def fetch_previous_runs(om, start, end):
+def fetch_previous_runs(om, start, end, days=None):
     """{lead_day: series} from the previous-runs archive (day 0 = the latest run's first hours)."""
+    days = tuple(days) if days else tuple(range(mos.MAX_LEAD_DAY + 1))
     names = []
     for key, var in mos.OM_VARS.items():
-        names.append(var)
-        names += [f"{var}_previous_day{n}" for n in range(1, mos.MAX_LEAD_DAY + 1)]
-    out = {n: defaultdict(dict) for n in range(mos.MAX_LEAD_DAY + 1)}
+        names += [var if n == 0 else f"{var}_previous_day{n}" for n in days]
+    out = {n: defaultdict(dict) for n in days}
     t = start
     while t < end:
         t2 = min(t + timedelta(days=90), end)
@@ -148,7 +155,7 @@ def fetch_previous_runs(om, start, end):
         body = get(url, pause=2)
         if body:
             j = json.loads(body)
-            for n in range(mos.MAX_LEAD_DAY + 1):
+            for n in days:
                 part = parse_hourly(j, "" if n == 0 else f"_previous_day{n}")
                 for k, d in part.items():
                     out[n][k].update(d)
@@ -157,7 +164,7 @@ def fetch_previous_runs(om, start, end):
     return out
 
 
-def fetch_single_runs(om, start, end):
+def fetch_single_runs(om, start, end, fdays=9):
     """[(run time, series)] for each available 00Z/12Z run, downloaded a few at a time."""
     from concurrent.futures import ThreadPoolExecutor
     names = ",".join(mos.OM_VARS.values())
@@ -169,7 +176,7 @@ def fetch_single_runs(om, start, end):
 
     def one(t):
         body = get(f"{SINGLE}?latitude={LAT}&longitude={LON}&models={om}&run={t:%Y-%m-%dT%H:%M}"
-                   f"&forecast_days=9&hourly={names}{UNITS}", tries=2, pause=0.3)
+                   f"&forecast_days={fdays}&hourly={names}{UNITS}", tries=2, pause=0.3)
         if body:
             j = json.loads(body)
             if "hourly" in j:
@@ -194,8 +201,9 @@ def samples(model, cfg, obs, now):
             t -= timedelta(days=15)
         single_start = t
         log(f"  {model}: individual runs kept from about {single_start:%Y-%m-%d}")
-    prev_end = (single_start or now) - timedelta(days=1)
-    prev = fetch_previous_runs(cfg["om"], cfg["prev_start"], prev_end)
+    # models whose archive is used alongside the individual runs ("single_all") take it up to now
+    prev_end = (now if cfg.get("single_all") else (single_start or now)) - timedelta(days=1)
+    prev = fetch_previous_runs(cfg["om"], cfg["prev_start"], prev_end, cfg.get("prev_days"))
     for n, series in prev.items():
         times = sorted(series.get("t2m", {}))
         for t in times:
@@ -209,7 +217,7 @@ def samples(model, cfg, obs, now):
                 if y is not None:
                     out[(el, n, t.hour)].append((t, x, y))
     if single_start:
-        for run, series in fetch_single_runs(cfg["om"], single_start, now - timedelta(days=1)):
+        for run, series in fetch_single_runs(cfg["om"], single_start, now - timedelta(days=1), cfg.get("single_days", 9)):
             for t in sorted(series.get("t2m", {})):
                 lead = (t - run).total_seconds() / 3600
                 if lead < 6 or t > now:
@@ -316,6 +324,14 @@ def main():
              "lead_day": "round((lead hours - 4) / 24), 0-7", "models": {}}
     verif = {"trained": coefs["trained"], "holdout": [cutoff.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d")],
              "units": {"MAE": "F for TMP, DPT, XN; kt for WSP", "Brier": "P06, P12, P24 (0 = perfect)"}, "models": {}}
+    if len(sys.argv) > 1:
+        try:
+            old_c, old_v = json.load(open("mos/coefficients.json")), json.load(open("mos/verification.json"))
+            coefs["models"] = {k: v for k, v in old_c["models"].items() if k not in MODELS}
+            verif["models"] = {k: v for k, v in old_v["models"].items() if k not in MODELS}
+            coefs["trained"], verif["trained"], verif["holdout"] = old_c["trained"], old_v["trained"], old_v["holdout"]
+        except (OSError, ValueError, KeyError):
+            pass
     for model, cfg in MODELS.items():
         log(f"{model}: building samples")
         data = samples(model, cfg, obs, now)

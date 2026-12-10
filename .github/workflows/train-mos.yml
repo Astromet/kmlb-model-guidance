@@ -5,6 +5,10 @@ on:
     # Weekly, Sunday 07:20 UTC
     - cron: "20 7 * * 0"
   workflow_dispatch:
+    inputs:
+      models:
+        description: "Models to train, space-separated (blank = all)"
+        default: ""
 
 permissions:
   contents: write
@@ -23,8 +27,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install numpy
-      - name: Train ECMWF and UKMET MOS for KMLB
-        run: python3 train_mos.py
+      - name: Train ECMWF, UKMET and HRRR MOS for KMLB
+        run: python3 train_mos.py ${{ inputs.models }}
       - name: Commit the new equations
         run: |
           git config user.name "github-actions[bot]"
