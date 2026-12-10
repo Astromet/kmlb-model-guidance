@@ -57,3 +57,26 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  # GitHub often skips scheduled runs, so each run also starts the next one at about :25 past the
+  # next hour. Only the newest waiting chain survives (cancel-in-progress), so runs never pile up.
+  next:
+    needs: deploy
+    if: always()
+    runs-on: ubuntu-latest
+    concurrency:
+      group: chain
+      cancel-in-progress: true
+    permissions:
+      actions: write
+    steps:
+      - name: Wait, then start the next update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          now=$(date -u +%s)
+          next=$(( (now / 3600 + 1) * 3600 + 25 * 60 ))
+          [ $((next - now)) -gt 3600 ] && next=$((next - 3600))
+          echo "next update at $(date -u -d @$next +%H:%MZ)"
+          sleep $((next - now))
+          gh workflow run update.yml -R "${{ github.repository }}" --ref main
