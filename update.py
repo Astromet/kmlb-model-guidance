@@ -65,7 +65,8 @@ def get_json(url):
 
 
 def run_time(text):
-    m = re.search(r"(\d\d)/(\d\d)/(\d{4})\s+(\d\d)(\d\d) UTC", text[:400]) if text else None
+    # month and day can be one digit (" 1/02/2027"), so allow 1 or 2
+    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d\d)(\d\d) UTC", text[:400]) if text else None
     return datetime(int(m[3]), int(m[1]), int(m[2]), int(m[4]), tzinfo=UTC) if m else None
 
 
@@ -603,8 +604,10 @@ def lamp_block(text, sta):
 
 def parse_lamp(block, rows):
     lines = block.split("\n")
-    run = datetime.strptime(re.search(r"(\d\d/\d\d/\d{4})\s+(\d{4}) UTC", lines[0]).group(0)[:-4].strip(),
-                            "%m/%d/%Y  %H%M").replace(tzinfo=UTC)
+    run = run_time(lines[0])
+    if run is None:
+        raise ValueError("no issuance time in LAMP header")
+    run = run.replace(minute=int(re.search(r"\d{1,2}/\d{1,2}/\d{4}\s+\d\d(\d\d) UTC", lines[0])[1]))
     rowmap = {l[1:4].strip(): l for l in lines[1:] if l[1:4].strip()}
     base = run.replace(minute=0)
     if "HR" in rowmap:  # extension: projection hours from the issuance hour
