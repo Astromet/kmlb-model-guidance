@@ -1,0 +1,31 @@
+{
+ "station": "KMLB",
+ "generated": "2027-01-02T14:25Z",
+ "runs": {
+  "GFS MOS": "2027-01-02T06:00Z",
+  "GFS MOS prior": "2027-01-01T18:00Z",
+  "NBM": "2027-01-02T07:00Z",
+  "NBM prior": "2027-01-01T19:00Z",
+  "ECMWF": "2027-01-02T06:00Z",
+  "ECMWF ENS": "2027-01-02T00:00Z",
+  "ECMWF MOS": "2026-12-27T14:00Z",
+  "ECMWF prior": "2027-01-01T18:00Z",
+  "UKMET": "2027-01-02T06:00Z",
+  "UKMET ENS": "2027-01-02T00:00Z",
+  "UKMET MOS": "2026-12-27T14:00Z",
+  "UKMET prior": "2027-01-01T18:00Z",
+  "HRRR": "2027-01-02T12:00Z",
+  "HRRR MOS": "2026-12-27T14:00Z",
+  "HRRR prior": "2027-01-02T00:00Z",
+  "GFS MEX": "2027-01-02T00:00Z",
+  "ECMWF extended": "2027-01-02T00:00Z",
+  "ECMWF extended ENS": "2027-01-02T00:00Z",
+  "ECMWF extended MOS": "2026-12-27T14:00Z",
+  "UKMET extended": "2027-01-02T00:00Z",
+  "UKMET extended ENS": "2027-01-02T00:00Z",
+  "UKMET extended MOS": "2026-12-27T14:00Z",
+  "LAMP": "2027-01-02T13:30Z",
+  "NWS": "2027-01-02T12:55Z",
+  "NWS grid": "MLB 56,52"
+ }
+}
